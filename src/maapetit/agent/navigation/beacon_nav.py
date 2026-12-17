@@ -572,24 +572,64 @@ def _water_side_bias(frame: Frame) -> int:
     return 0
 
 
-def _scene_motion(prev: Frame | None, curr: Frame) -> float:
-    """Measure static-world scrolling speed beside the character while ignoring ocean wave shimmer."""
-    if prev is None or prev.shape != curr.shape:
-        return 99.0
-    # Sample mid+lower left/right scenery (pier deck, crates, trees, ground) outside the center player sprite.
-    strips = (
-        (prev[240:620, 60:450], curr[240:620, 60:450]),
-        (prev[240:620, 830:1220], curr[240:620, 830:1220]),
-    )
+# Mid+lower left/right scenery (pier deck, crates, trees, ground) outside the center player sprite.
+_DEFAULT_MOTION_STRIPS: tuple[tuple[slice, slice], ...] = (
+    (slice(240, 620), slice(60, 450)),
+    (slice(240, 620), slice(830, 1220)),
+)
+
+
+def scene_motion_sample(
+    prev: Frame | None,
+    curr: Frame,
+    *,
+    strips: tuple[tuple[slice, slice], ...] = _DEFAULT_MOTION_STRIPS,
+) -> float | None:
+    """Like `scene_motion` but returns `None` instead of a number when there is nothing
+    reliable to measure: no/mismatched previous frame, no strips, or every sampled strip is
+    so ocean-dominated that it would otherwise have to fall back to a whole-crop diff that
+    wave shimmer alone can push past typical motion thresholds.
+    """
+    if prev is None or prev.shape != curr.shape or not strips:
+        return None
     scores: list[float] = []
-    for p_crop, c_crop in strips:
+    any_non_ocean = False
+    for row, col in strips:
+        p_crop, c_crop = prev[row, col], curr[row, col]
         diff = cv2.absdiff(p_crop, c_crop).mean(axis=2)
         non_ocean = ~_ocean_mask(c_crop)
         if int(np.count_nonzero(non_ocean)) >= 3000:
+            any_non_ocean = True
             scores.append(float(np.mean(diff[non_ocean])))
         else:
             scores.append(float(np.mean(diff)))
-    return float(sum(scores) / len(scores)) if scores else 99.0
+    if not scores or not any_non_ocean:
+        return None
+    return float(sum(scores) / len(scores))
+
+
+def scene_motion(
+    prev: Frame | None,
+    curr: Frame,
+    *,
+    strips: tuple[tuple[slice, slice], ...] = _DEFAULT_MOTION_STRIPS,
+) -> float:
+    """Measure static-world scrolling speed beside the character while ignoring ocean wave shimmer.
+
+    `strips` are `(row_slice, col_slice)` pairs sampled from both frames; callers whose own HUD
+    overlays (e.g. a jump prompt badge) intrude on the default strips should pass their own.
+
+    Returns the documented fail-open sentinel `99.0` — "assume motion, can't tell" — when
+    `scene_motion_sample` returns `None`: no previous frame, a shape mismatch (e.g. a window
+    resize between captures), empty `strips`, or every sampled strip lacking enough non-ocean
+    scenery to judge reliably (e.g. a camera angle facing open water on both sides).
+    """
+    sample = scene_motion_sample(prev, curr, strips=strips)
+    return 99.0 if sample is None else sample
+
+
+def _scene_motion(prev: Frame | None, curr: Frame) -> float:
+    return scene_motion(prev, curr)
 
 
 def _sky_band_ratios(frame: Frame) -> tuple[float, float]:

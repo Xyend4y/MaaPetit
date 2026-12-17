@@ -18,6 +18,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
+import math
 import random
 import re
 import time as wall_time
@@ -39,7 +40,7 @@ from maapetit.agent.game_view import (
     scale_bottom_anchored_roi,
 )
 from maapetit.agent.mouse_guard import has_unmodified_key_down, is_any_key_down
-from maapetit.agent.navigation.beacon_nav import VK_LSHIFT, sprint_button_state
+from maapetit.agent.navigation.beacon_nav import VK_LSHIFT, scene_motion, sprint_button_state
 from maapetit.agent.navigation.controller import ForegroundInput, scroll_controller, swipe_controller
 from maapetit.agent.navigation.models import GameWindowClosed
 from maapetit.agent.scheduling import PeriodicSchedule
@@ -95,6 +96,21 @@ PICKUP_LABEL_PICK = "拾取"
 PICKUP_LABEL_HARVEST = "采摘"
 PICKUP_LABEL_SNOWBALL = "拾取雪球"
 PICKUP_LABEL_OPEN = "打开"
+
+# Scenery strips for the auto-jump re-arm check: narrower/higher than beacon_nav's default so they
+# never overlap `jump_vision.JUMP_PROMPT_ROI` (x=1170..1270, y=420..530) or the bottom HUD/chat band.
+AUTO_JUMP_MOTION_STRIPS: tuple[tuple[slice, slice], ...] = (
+    (slice(240, 520), slice(60, 450)),
+    (slice(240, 520), slice(830, 1140)),
+)
+AUTO_JUMP_MOTION_SAMPLE_INTERVAL = 0.30
+AUTO_JUMP_MOTION_THRESHOLD = 2.2
+AUTO_JUMP_MOTION_STREAK_REQUIRED = 2
+AUTO_JUMP_PROMPT_MISSING_STREAK_REQUIRED = 2
+# scene_motion()'s documented fail-open sentinel for "can't tell" (no/mismatched previous
+# frame, or every sampled strip lacked enough non-ocean scenery to read reliably). Must be
+# treated as unknown, never as a genuine high-motion sample, when deciding to re-arm.
+AUTO_JUMP_MOTION_UNKNOWN_SENTINEL = 99.0
 DEFAULT_PICKUP_EXACT_LABELS: tuple[str, ...] = (PICKUP_LABEL_PICK,)
 _KEYWORD_SPLIT_RE = re.compile(r"[,，、;；\s]+")
 _PICKUP_SEP_RE = re.compile(r"[\s·•:：]+")
@@ -1930,6 +1946,11 @@ class Exploration(Runtime):
         harvest_last_passive_sig: _BubbleTextSig | None = None
         eats = 0
         jumps = 0
+        jump_prompt_consumed = False
+        jump_prompt_prev_frame: Frame | None = None
+        jump_prompt_prev_at: float | None = None
+        jump_prompt_motion_streak = 0
+        jump_prompt_missing_streak = 0
         sprints = 0
         catches = 0
         bugs = 0
@@ -1969,6 +1990,8 @@ class Exploration(Runtime):
 
         def _loop() -> bool:
             nonlocal advances, choice_blocks, pickups, reels, eats, jumps, sprints, catches, bugs, rhythm_runs, cooking_clicks, crafting_clicks
+            nonlocal jump_prompt_consumed, jump_prompt_prev_frame, jump_prompt_prev_at
+            nonlocal jump_prompt_motion_streak, jump_prompt_missing_streak
             nonlocal rhythm_rounds, rhythm_notes, rhythm_failures, rhythm_bar_sum, rhythm_bar_n
             nonlocal harvest_last_passive_sig
             nonlocal footprints_claims, encyclopedia_claims
@@ -1978,6 +2001,22 @@ class Exploration(Runtime):
             nonlocal last_choice_sig, last_choice_at
             nonlocal bg_key_stall_count, bg_key_last_sig, bg_use_click_fallback
             nonlocal fp_reject_sig, fp_stalled_sig, enc_reject_sig, enc_stalled_sig
+
+            def _reset_jump_motion_baseline() -> None:
+                # Any tick that can't (or didn't) evaluate auto_jump's motion sample —
+                # unfocused, minimized, stopped, dialogue-guarded, a skipped capture, or a
+                # blocking feature (rhythm/footprints) that just `continue`d past it — must
+                # drop the scroll baseline so the next real sample isn't diffed against a
+                # stale pre-interruption frame, and must also zero the missing-prompt streak
+                # so two misses separated by an interruption can't be miscounted as
+                # consecutive. The latch itself (jump_prompt_consumed) is left untouched.
+                nonlocal jump_prompt_prev_frame, jump_prompt_prev_at
+                nonlocal jump_prompt_motion_streak, jump_prompt_missing_streak
+                jump_prompt_prev_frame = None
+                jump_prompt_prev_at = None
+                jump_prompt_motion_streak = 0
+                jump_prompt_missing_streak = 0
+
             while not self.stopped:
                 if not adapter.window_alive():
                     raise GameWindowClosed("连接的游戏窗口已经关闭。")
@@ -1985,6 +2024,7 @@ class Exploration(Runtime):
                     dialogue_burst_active = False
                     dialogue_miss_since = None
                     dialogue_exit_latched = False
+                    _reset_jump_motion_baseline()
                     if cook_ctrl is not None:
                         cook_ctrl.reset()
                     if craft_ctrl is not None:
@@ -1994,6 +2034,11 @@ class Exploration(Runtime):
                     continue
 
                 foreground = adapter.foreground()
+                if not foreground:
+                    # Covers the idle-no-due tick below too: losing focus while nothing is
+                    # due yet would otherwise leave the stale baseline from before the
+                    # defocus sitting around until auto_jump next comes due.
+                    _reset_jump_motion_baseline()
                 can_bg_capture = not adapter.capture_requires_foreground
                 now = wall_time.monotonic()
                 if dialogue_on:
@@ -2070,10 +2115,18 @@ class Exploration(Runtime):
                     now_skip = wall_time.monotonic()
                     for name in due:
                         schedule.checked(name, now_skip, acted=False)
+                    # No frame was captured this tick: drop the motion baseline (not the latch)
+                    # so it isn't later compared against a stale pre-skip frame.
+                    _reset_jump_motion_baseline()
                     continue
 
                 frame = self._capture_assist()
                 frame_ts = wall_time.monotonic()
+                if frame is None:
+                    # A failed capture skips auto_jump's motion evaluation for this tick (if it
+                    # is due at all), so drop the baseline/counters here regardless of which
+                    # features happen to be due.
+                    _reset_jump_motion_baseline()
                 dialogue_active_now = False
                 frame_cache = _AssistFrameCache()
 
@@ -2150,6 +2203,10 @@ class Exploration(Runtime):
                             dialogue_burst_active = False
                             dialogue_miss_since = None
                             dialogue_exit_latched = False
+                            # The rhythm session blocked for a while; auto_jump (if due) was
+                            # never evaluated this tick, so its baseline would otherwise be
+                            # diffed against a long-stale pre-minigame frame next time.
+                            _reset_jump_motion_baseline()
                             for name in due:
                                 schedule.checked(name, now_r, acted=(name == "rhythm"))
                             continue
@@ -2585,25 +2642,102 @@ class Exploration(Runtime):
 
                 if "auto_jump" in due and has_jump_prompt is not None:
                     jump_acted = False
+                    # Only the dialogue-guard timestamp uses wall-clock evaluation time; the
+                    # motion anchor/sampling interval below use frame_ts (capture time).
                     now_j = wall_time.monotonic()
                     in_dialogue_guard = dialogue_active_now or (now_j - last_dialogue_seen_at) < 0.55
-                    if not in_dialogue_guard and frame is not None and adapter.foreground() and not self.stopped:
-                        if has_jump_prompt(
+                    if frame is None or not adapter.foreground() or self.stopped or in_dialogue_guard:
+                        # No frame to evaluate this tick (unfocused/stopped/dialogue-guarded):
+                        # drop the motion baseline so it's never diffed against a stale frame
+                        # once capture resumes, but keep the latch — resuming must not itself
+                        # count as "the scene moved" and fire an extra press.
+                        _reset_jump_motion_baseline()
+                    else:
+                        prompt_now = has_jump_prompt(
                             frame,
                             vertical_scale=self.capture_vertical_scale,
                             horizontal_scale=self.capture_horizontal_scale,
-                        ):
-                            if jump_binding.kind == "mouse":
-                                jump_acted = adapter.click_mouse(jump_binding.code, seconds=0.04)
+                        )
+                        if not prompt_now:
+                            jump_prompt_prev_frame = None
+                            jump_prompt_prev_at = None
+                            jump_prompt_motion_streak = 0
+                            if jump_prompt_consumed:
+                                # Require 2 consecutive misses (not 1) so a single detector
+                                # flicker near the threshold can't silently re-arm the latch
+                                # mid-obstacle. Only counted while a latch is actually armed,
+                                # so this can't grow unbounded while no prompt is on screen.
+                                jump_prompt_missing_streak += 1
+                                if jump_prompt_missing_streak >= AUTO_JUMP_PROMPT_MISSING_STREAK_REQUIRED:
+                                    jump_prompt_consumed = False
+                                    jump_prompt_missing_streak = 0
                             else:
-                                jump_acted = bool(self.controller.post_click_key(jump_binding.code).wait().succeeded)
-                            if jump_acted:
-                                jumps += 1
-                                if jumps == 1 or jumps % 20 == 0:
-                                    self.log(
-                                        f"自动跳跃已触发 {jumps} 次（检测到右侧黄色跳跃提示）。",
-                                        detail=True,
+                                jump_prompt_missing_streak = 0
+                        else:
+                            jump_prompt_missing_streak = 0
+                            if jump_prompt_consumed:
+                                if jump_prompt_prev_frame is None or jump_prompt_prev_at is None:
+                                    # First live frame after the latch (or after a baseline
+                                    # reset above): (re)anchor only, don't count it as a sample.
+                                    # Anchored to the frame's own capture time (frame_ts), not
+                                    # "now" at auto_jump evaluation time, since a blocking
+                                    # feature (fishing/dialogue/etc.) earlier in this tick can
+                                    # push evaluation well past the actual capture.
+                                    jump_prompt_prev_frame = frame
+                                    jump_prompt_prev_at = frame_ts
+                                elif frame_ts - jump_prompt_prev_at >= AUTO_JUMP_MOTION_SAMPLE_INTERVAL:
+                                    # Same prompt still on screen; only re-arm once the world
+                                    # beside the character has actually scrolled for 2 sampling
+                                    # windows in a row (dodges single-frame glitches), sampled at
+                                    # >=0.3s apart rather than every 0.1s scheduler tick.
+                                    motion = (
+                                        scene_motion(
+                                            jump_prompt_prev_frame, frame, strips=AUTO_JUMP_MOTION_STRIPS
+                                        )
+                                        if jump_prompt_prev_frame.shape == frame.shape
+                                        else math.nan
                                     )
+                                    if (
+                                        math.isfinite(motion)
+                                        and motion < AUTO_JUMP_MOTION_UNKNOWN_SENTINEL
+                                        and motion >= AUTO_JUMP_MOTION_THRESHOLD
+                                    ):
+                                        jump_prompt_motion_streak += 1
+                                    else:
+                                        # Either genuinely calm, or an unreliable/unknown sample
+                                        # (resolution changed, non-finite, or scene_motion's own
+                                        # fail-open sentinel for e.g. an all-ocean strip pair) —
+                                        # unknown must never masquerade as motion and advance
+                                        # the unlatch streak.
+                                        jump_prompt_motion_streak = 0
+                                    jump_prompt_prev_frame = frame
+                                    jump_prompt_prev_at = frame_ts
+                                    if jump_prompt_motion_streak >= AUTO_JUMP_MOTION_STREAK_REQUIRED:
+                                        jump_prompt_consumed = False
+                                        jump_prompt_motion_streak = 0
+                            if prompt_now and not jump_prompt_consumed:
+                                if jump_binding.kind == "mouse":
+                                    jump_acted = adapter.click_mouse(jump_binding.code, seconds=0.04)
+                                else:
+                                    jump_acted = bool(
+                                        self.controller.post_click_key(jump_binding.code).wait().succeeded
+                                    )
+                                if jump_acted:
+                                    # By design: one press per persistent prompt+static-scene episode.
+                                    # If the first jump didn't clear the obstacle and the character/
+                                    # camera stays put, we deliberately don't retry on a timeout (that
+                                    # reintroduces the chat-mashes-space regression) — only a cleared
+                                    # prompt or detected scene motion re-arms the latch.
+                                    jump_prompt_consumed = True
+                                    jump_prompt_motion_streak = 0
+                                    jump_prompt_prev_frame = frame
+                                    jump_prompt_prev_at = frame_ts
+                                    jumps += 1
+                                    if jumps == 1 or jumps % 20 == 0:
+                                        self.log(
+                                            f"自动跳跃已触发 {jumps} 次（检测到右侧黄色跳跃提示）。",
+                                            detail=True,
+                                        )
                     schedule.checked("auto_jump", wall_time.monotonic(), acted=jump_acted)
 
                 # Share one half-res yellow candidate scan across both auto_catch and auto_bug.
@@ -2861,6 +2995,9 @@ class Exploration(Runtime):
                         for name in due:
                             if name != "footprints":
                                 schedule.checked(name, now_fp, acted=False)
+                        # The footprints claim run (scrolling/swiping) blocked for a while;
+                        # drop the auto_jump baseline for the same reason as the rhythm path.
+                        _reset_jump_motion_baseline()
                         continue
 
                 if "encyclopedia" in due and self._collection_vision is not None and claim_helpers is not None:
