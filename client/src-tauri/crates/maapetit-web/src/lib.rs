@@ -73,7 +73,9 @@ fn bind_non_inheritable_listener(addr: SocketAddr) -> std::io::Result<tokio::net
 #[cfg(windows)]
 fn disable_socket_inheritance(listener: &std::net::TcpListener) -> std::io::Result<()> {
     use std::os::windows::io::AsRawSocket;
-    use windows::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT};
+    use windows::Win32::Foundation::{
+        SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT,
+    };
 
     let raw = listener.as_raw_socket() as *mut std::ffi::c_void;
     unsafe {
@@ -234,16 +236,23 @@ pub fn web_server_info(listener: Option<(u16, bool)>) -> WebServerInfo {
     }
 }
 
+fn ipv4_from_sockaddr_bytes(bytes: &[u8], ipv4_family: u16) -> Option<Ipv4Addr> {
+    if bytes.len() < 8 || u16::from_ne_bytes([bytes[0], bytes[1]]) != ipv4_family {
+        return None;
+    }
+    Some(Ipv4Addr::new(bytes[4], bytes[5], bytes[6], bytes[7]))
+}
+
 /// Enumerate IPv4 addresses on Windows adapters without a hardware address, such as Wintun.
 #[cfg(windows)]
 fn enumerate_windows_macless_ipv4() -> Vec<LanAddress> {
+    use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
     use windows::Win32::NetworkManagement::IpHelper::{
         GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
         GAA_FLAG_SKIP_MULTICAST, GET_ADAPTERS_ADDRESSES_FLAGS, IP_ADAPTER_ADDRESSES_LH,
         IP_ADAPTER_UNICAST_ADDRESS_LH,
     };
     use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
-    use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
 
     let flags = GET_ADAPTERS_ADDRESSES_FLAGS(
         GAA_FLAG_SKIP_ANYCAST.0 | GAA_FLAG_SKIP_MULTICAST.0 | GAA_FLAG_SKIP_DNS_SERVER.0,
@@ -254,18 +263,48 @@ fn enumerate_windows_macless_ipv4() -> Vec<LanAddress> {
         return Vec::new();
     }
 
-    let mut buffer = vec![0u64; (size as usize).div_ceil(std::mem::size_of::<u64>())];
-    let buffer_start = buffer.as_mut_ptr() as usize;
-    let buffer_len = buffer.len() * std::mem::size_of::<u64>();
-    let Some(buffer_end) = buffer_start.checked_add(buffer_len) else {
+    const MAX_ADAPTER_BUFFER_SIZE: u32 = 16 * 1024 * 1024;
+    let mut allocation = None;
+    for attempt in 0..=3 {
+        if size == 0 || size > MAX_ADAPTER_BUFFER_SIZE {
+            return Vec::new();
+        }
+        let mut buffer = vec![0u64; (size as usize).div_ceil(std::mem::size_of::<u64>())];
+        let buffer_start = buffer.as_mut_ptr() as usize;
+        let buffer_len = buffer.len() * std::mem::size_of::<u64>();
+        let Some(buffer_end) = buffer_start.checked_add(buffer_len) else {
+            return Vec::new();
+        };
+        let adapters = buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        let mut required_size = size;
+        let result = unsafe {
+            GetAdaptersAddresses(
+                AF_INET.0 as u32,
+                flags,
+                None,
+                Some(adapters),
+                &mut required_size,
+            )
+        };
+        if result == ERROR_SUCCESS.0 {
+            allocation = Some((buffer, buffer_start, buffer_end));
+            break;
+        }
+        if result != ERROR_BUFFER_OVERFLOW.0
+            || attempt == 3
+            || required_size == 0
+            || required_size > MAX_ADAPTER_BUFFER_SIZE
+        {
+            return Vec::new();
+        }
+        size = required_size;
+    }
+
+    let Some((mut buffer, buffer_start, buffer_end)) = allocation else {
         return Vec::new();
     };
+    let buffer_len = buffer_end - buffer_start;
     let adapters = buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
-    let result =
-        unsafe { GetAdaptersAddresses(AF_INET.0 as u32, flags, None, Some(adapters), &mut size) };
-    if result != ERROR_SUCCESS.0 {
-        return Vec::new();
-    }
 
     fn contains_range(start: usize, end: usize, pointer: *const u8, len: usize) -> bool {
         let address = pointer as usize;
@@ -341,9 +380,9 @@ fn enumerate_windows_macless_ipv4() -> Vec<LanAddress> {
                             socket_address.cast::<u8>(),
                             std::mem::size_of::<SOCKADDR_IN>(),
                         );
-                        if u16::from_ne_bytes([bytes[0], bytes[1]]) == AF_INET.0 {
+                        if let Some(ip) = ipv4_from_sockaddr_bytes(bytes, AF_INET.0) {
                             addresses.push(LanAddress {
-                                ip: Ipv4Addr::new(bytes[4], bytes[5], bytes[6], bytes[7]),
+                                ip,
                                 name: name.clone(),
                             });
                         }
@@ -444,6 +483,17 @@ mod address_tests {
     }
 
     #[test]
+    fn sockaddr_bytes_convert_to_ipv4() {
+        let bytes = [2, 0, 0, 0, 192, 168, 1, 42];
+        assert_eq!(
+            ipv4_from_sockaddr_bytes(&bytes, 2),
+            Some(Ipv4Addr::new(192, 168, 1, 42))
+        );
+        assert_eq!(ipv4_from_sockaddr_bytes(&bytes, 23), None);
+        assert_eq!(ipv4_from_sockaddr_bytes(&bytes[..7], 2), None);
+    }
+
+    #[test]
     fn cgnat_tailscale_address_is_ranked_as_virtual_private() {
         let tailscale = LanAddress {
             ip: "100.64.0.2".parse().unwrap(),
@@ -484,11 +534,7 @@ fn is_lan_host(host: &str) -> bool {
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
         return match ip {
             IpAddr::V4(v4) => {
-                let octets = v4.octets();
-                v4.is_private()
-                    || v4.is_loopback()
-                    || v4.is_link_local()
-                    || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+                v4.is_private() || v4.is_loopback() || v4.is_link_local() || is_cgnat(v4)
             }
             IpAddr::V6(v6) => {
                 let first = v6.segments()[0];
@@ -1005,4 +1051,6 @@ mod security_hardening_tests {
             false
         ));
     }
+
+
 }
