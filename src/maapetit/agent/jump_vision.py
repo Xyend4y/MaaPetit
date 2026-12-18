@@ -32,22 +32,42 @@ def has_jump_prompt(
               & (hsv[:, :, 1] >= 130) & (hsv[:, :, 2] >= 170)).astype(np.uint8)
     # Fill small holes from the keycap glyph and antialiasing, then look for the
     # compact yellow disk itself instead of treating any yellow-rich ROI as a prompt.
+    kernel_w = max(3, round(5 * max(0.1, horizontal_scale)))
+    kernel_h = max(3, round(5 * max(0.1, vertical_scale)))
     yellow = cv2.morphologyEx(
-        yellow, cv2.MORPH_CLOSE, np.ones((5, 5), dtype=np.uint8), iterations=1,
+        yellow, cv2.MORPH_CLOSE, np.ones((kernel_h, kernel_w), dtype=np.uint8), iterations=1,
     )
     contours, _ = cv2.findContours(yellow, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    scale_x = max(0.1, horizontal_scale)
+    scale_y = max(0.1, vertical_scale)
     for contour in contours:
-        area = cv2.contourArea(contour)
+        # Measure in reference-sized coordinates so the same physical prompt keeps
+        # its bounds and circularity under independent horizontal/vertical squeezing.
+        canonical = np.rint(
+            contour.astype(np.float32) / np.array([[[scale_x, scale_y]]], dtype=np.float32)
+        ).astype(np.int32)
+        area = cv2.contourArea(canonical)
         if not 900 <= area <= 3300:
             continue
-        x, y, width, height = cv2.boundingRect(contour)
-        if x < 6 or y < 6 or x + width > rw - 6 or y + height > rh - 6:
+        x, y, width, height = cv2.boundingRect(canonical)
+        canonical_rw = rw / scale_x
+        canonical_rh = rh / scale_y
+        if (
+            x < 6 or y < 6
+            or x + width > canonical_rw - 6
+            or y + height > canonical_rh - 6
+        ):
             continue
         center_x = x + width / 2
         center_y = y + height / 2
-        if not 0.20 * rw <= center_x <= 0.80 * rw or not 0.42 * rh <= center_y <= 0.85 * rh:
+        if (
+            not 0.20 * canonical_rw <= center_x <= 0.80 * canonical_rw
+            or not 0.42 * canonical_rh <= center_y <= 0.85 * canonical_rh
+        ):
             continue
-        if not 38 <= width <= 64 or not 38 <= height <= 64:
+        if not 34 <= width <= 72:
+            continue
+        if not 34 <= height <= 72:
             continue
         if min(width, height) / max(width, height) < 0.72:
             continue

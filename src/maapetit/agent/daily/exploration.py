@@ -2656,7 +2656,9 @@ class Exploration(Runtime):
                                 elif jump_binding.kind == "mouse":
                                     jump_acted = adapter.click_mouse(jump_binding.code, seconds=0.04)
                                 else:
-                                    jump_acted = bool(self.controller.post_click_key(jump_binding.code).wait().succeeded)
+                                    jump_acted = bool(
+                                        self.controller.post_click_key(jump_binding.code).wait().succeeded
+                                    )
                                 if jump_acted:
                                     # By design: one press per persistently visible prompt episode.
                                     # We deliberately don't retry on a timeout (that reintroduces
