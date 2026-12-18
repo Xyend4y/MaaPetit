@@ -15,10 +15,12 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+import cv2
 import numpy as np
 
 from maapetit.agent.daily import exploration as exp_mod
 from maapetit.agent.game_keys import GameKeys
+from maapetit.agent.jump_vision import has_jump_prompt as detect_jump_prompt
 
 SPACE = 32
 
@@ -130,6 +132,55 @@ def _run_case(
 
 
 class TestResidentAutoJumpLatch(unittest.TestCase):
+    def test_yellow_scene_false_positive_never_sends_space_when_dialogue_is_off(self) -> None:
+        scene = _flat_frame()
+        scene[390:560, 1150:1290] = (51, 191, 242)
+        exp = _make_exp()
+        exp._detector.detect = Mock(return_value=None)
+        _run_case(
+            exp,
+            prompt_fn=lambda _t: detect_jump_prompt(scene),
+            frame_fn=lambda _t: scene,
+        )
+        exp.controller.post_click_key.assert_not_called()
+        exp._detector.detect.assert_not_called()
+
+    def test_dialogue_bubble_guards_true_jump_candidate_when_dialogue_is_off(self) -> None:
+        scene = _flat_frame()
+        exp = _make_exp()
+        exp._detector.detect = Mock(return_value=object())
+        _run_case(
+            exp,
+            prompt_fn=lambda _t: True,
+            frame_fn=lambda _t: scene,
+            detect_fn=lambda _t: object(),
+        )
+        exp.controller.post_click_key.assert_not_called()
+        self.assertGreater(exp._detector.detect.call_count, 0)
+        self.assertTrue(
+            all(call.kwargs.get("include_waiting") is True for call in exp._detector.detect.call_args_list)
+        )
+
+    def test_dialogue_detector_is_skipped_without_jump_candidate(self) -> None:
+        scene = _flat_frame()
+        exp = _make_exp()
+        exp._detector.detect = Mock(return_value=None)
+        _run_case(exp, prompt_fn=lambda _t: False, frame_fn=lambda _t: scene)
+        exp.controller.post_click_key.assert_not_called()
+        exp._detector.detect.assert_not_called()
+
+    def test_real_jump_prompt_without_dialogue_still_uses_one_press_latch(self) -> None:
+        scene = _flat_frame()
+        cv2.circle(scene, (1220, 502), 27, (51, 191, 242), -1)
+        exp = _make_exp()
+        _run_case(
+            exp,
+            prompt_fn=lambda _t: detect_jump_prompt(scene),
+            frame_fn=lambda _t: scene,
+            duration=8.0,
+        )
+        exp.controller.post_click_key.assert_called_once_with(SPACE)
+
     def test_persistent_prompt_static_scene_presses_once(self) -> None:
         static = _flat_frame()
         exp = _make_exp()
