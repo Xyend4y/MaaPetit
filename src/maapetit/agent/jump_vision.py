@@ -30,7 +30,7 @@ _LARGE_MAX_SPAN = 104
 _LARGE_MAX_AREA = 7800
 
 
-def _has_glyph_cue(hsv: np.ndarray, contour: np.ndarray) -> bool:
+def _has_glyph_cue(hsv: Frame, contour: Frame) -> bool:
     """Whether a light, low-saturation glyph sits enclosed in the middle of the disc.
 
     Every quantity is a ratio against the contour's own bounding box or area, so the
@@ -39,7 +39,7 @@ def _has_glyph_cue(hsv: np.ndarray, contour: np.ndarray) -> bool:
     """
     x, y, width, height = cv2.boundingRect(contour)
     mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
-    cv2.drawContours(mask, [contour], -1, 1, thickness=-1)
+    cv2.drawContours(mask, [contour], -1, (1,), thickness=-1)
     rows, cols = np.ogrid[: hsv.shape[0], : hsv.shape[1]]
     # Only the central core of the disc counts: rim reflections and the space keycap
     # outline at the bottom of the button are light too, but are not the glyph.
@@ -62,7 +62,7 @@ def _has_glyph_cue(hsv: np.ndarray, contour: np.ndarray) -> bool:
     # Glyph-sized (not a dot or a scatter of speckles) and centred in the disc.
     if not 0.18 <= right - left <= 0.62 or not 0.20 <= bottom - top <= 0.62:
         return False
-    return 0.35 <= (left + right) / 2 <= 0.65 and 0.35 <= (top + bottom) / 2 <= 0.70
+    return bool(0.35 <= (left + right) / 2 <= 0.65 and 0.35 <= (top + bottom) / 2 <= 0.70)
 
 
 def has_jump_prompt(
