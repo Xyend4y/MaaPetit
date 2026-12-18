@@ -298,3 +298,79 @@ def test_perimeter_uses_reference_coordinates_under_squeeze() -> None:
         ), f"plus {scale_x}x/{scale_y}y"
     squeezed_16x10 = _squeeze_prompt_frame(plus(60, 26), 1.0, 0.9)
     assert not has_jump_prompt(squeezed_16x10, vertical_scale=0.9)
+
+
+# --- Compact candidates must be discs, not merely roundish (issue #862 follow-up) ------
+# The compact path used to accept anything with circularity >= 0.58 and fill >= 0.48. A
+# solid square (circ 0.785, fill ~0.95) or a dense flower patch (circ ~0.67, fill ~0.88)
+# passes that, and lowering the centre-y floor from 0.42 to 0.30 of the ROI let such
+# objects at e.g. (1225, 450) reach it. They must be rejected wherever they sit.
+COMPACT_POSITIONS = (
+    (1225, 450), (1225, 442), (1225, 470), (1225, 502), (1225, 520), (1190, 480), (1240, 480),
+)
+
+
+def _compact_square(center: tuple[int, int], half: int = 19) -> np.ndarray:
+    frame = _frame()
+    cx, cy = center
+    cv2.rectangle(frame, (cx - half, cy - half), (cx + half, cy + half), YELLOW, -1)
+    return frame
+
+
+def _compact_flower_patch(center: tuple[int, int]) -> np.ndarray:
+    frame = _frame()
+    cx, cy = center
+    for dy in range(-18, 19, 9):
+        for dx in range(-18, 19, 9):
+            cv2.circle(frame, (cx + dx, cy + dy), 4, YELLOW, -1)
+    return frame
+
+
+def _compact_diamond(center: tuple[int, int]) -> np.ndarray:
+    frame = _frame()
+    cx, cy = center
+    points = np.array([[cx, cy - 27], [cx + 27, cy], [cx, cy + 27], [cx - 27, cy]], np.int32)
+    cv2.fillPoly(frame, [points], YELLOW)
+    return frame
+
+
+def _compact_plus(center: tuple[int, int]) -> np.ndarray:
+    frame = _frame()
+    cx, cy = center
+    cv2.rectangle(frame, (cx - 24, cy - 11), (cx + 24, cy + 11), YELLOW, -1)
+    cv2.rectangle(frame, (cx - 11, cy - 24), (cx + 11, cy + 24), YELLOW, -1)
+    return frame
+
+
+def test_rejects_compact_squares_flower_patches_and_polygons_at_any_prompt_position() -> None:
+    builders = {
+        "square": _compact_square,
+        "big square": lambda c: _compact_square(c, 24),
+        "flower patch": _compact_flower_patch,
+        "diamond": _compact_diamond,
+        "plus": _compact_plus,
+    }
+    for name, build in builders.items():
+        for center in COMPACT_POSITIONS:
+            assert not has_jump_prompt(build(center)), f"{name} at {center}"
+
+
+def test_rejects_compact_non_discs_under_independent_squeeze() -> None:
+    for scale_x, scale_y in ((0.744, 1.0), (1.0, 0.8), (0.67, 0.9)):
+        for name, build in (("square", _compact_square), ("flower patch", _compact_flower_patch)):
+            squeezed = _squeeze_prompt_frame(build((1225, 450)), scale_x, scale_y)
+            assert not has_jump_prompt(
+                squeezed, horizontal_scale=scale_x, vertical_scale=scale_y,
+            ), f"{name} {scale_x}x/{scale_y}y"
+
+
+def test_still_detects_compact_discs_across_prompt_positions() -> None:
+    for center in COMPACT_POSITIONS:
+        for radius in (17, 24, 30):
+            frame = _frame()
+            cv2.circle(frame, center, radius, YELLOW, -1, lineType=cv2.LINE_AA)
+            cv2.rectangle(
+                frame, (center[0] - 8, center[1] - 8), (center[0] + 8, center[1] + 8),
+                (32, 32, 32), -1,
+            )
+            assert has_jump_prompt(frame), f"disc r{radius} at {center}"

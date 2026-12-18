@@ -23,6 +23,9 @@ JUMP_PROMPT_ROI = (1140, 390, 140, 170)
 # anything outside the compact bounds must also show the light glyph inside the disc.
 _COMPACT_MAX_SPAN = 72
 _COMPACT_MAX_AREA = 3300
+_COMPACT_MIN_CIRCULARITY = 0.70
+_COMPACT_FILL_RANGE = (0.62, 0.86)
+_COMPACT_MIN_ENCLOSING_RATIO = 0.85
 _LARGE_MAX_SPAN = 104
 _LARGE_MAX_AREA = 7800
 
@@ -123,7 +126,19 @@ def has_jump_prompt(
             and width <= _COMPACT_MAX_SPAN
             and height <= _COMPACT_MAX_SPAN
         ):
-            if circularity >= 0.58 and fill >= 0.48:
+            # Shape alone must say "disc": a disc fills ~0.785 of its bounding box and
+            # ~0.95+ of its minimum enclosing circle, while squares (fill ~0.95, circle
+            # ratio 0.64), diamonds (fill 0.5, ratio 0.64), pluses and dense flower
+            # patches (ratio ~0.67) all miss at least one of these.
+            (_, _), enclosing_radius = cv2.minEnclosingCircle(canonical)
+            enclosing_ratio = (
+                area / (np.pi * enclosing_radius * enclosing_radius) if enclosing_radius else 0.0
+            )
+            if (
+                circularity >= _COMPACT_MIN_CIRCULARITY
+                and _COMPACT_FILL_RANGE[0] <= fill <= _COMPACT_FILL_RANGE[1]
+                and enclosing_ratio >= _COMPACT_MIN_ENCLOSING_RATIO
+            ):
                 return True
             continue
         # Larger disc (the current button): require a clean, round, solid body and the
