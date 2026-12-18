@@ -236,6 +236,7 @@ pub fn web_server_info(listener: Option<(u16, bool)>) -> WebServerInfo {
     }
 }
 
+#[cfg(any(windows, test))]
 fn ipv4_from_sockaddr_bytes(bytes: &[u8], ipv4_family: u16) -> Option<Ipv4Addr> {
     if bytes.len() < 8 || u16::from_ne_bytes([bytes[0], bytes[1]]) != ipv4_family {
         return None;
@@ -313,7 +314,8 @@ fn enumerate_windows_macless_ipv4() -> Vec<LanAddress> {
 
     unsafe fn read_name(pointer: *const u16, start: usize, end: usize) -> String {
         let address = pointer as usize;
-        if address < start || address >= end || address % std::mem::align_of::<u16>() != 0 {
+        if address < start || address >= end || !address.is_multiple_of(std::mem::align_of::<u16>())
+        {
             return String::new();
         }
         let max_units = (end - address) / std::mem::size_of::<u16>();
