@@ -18,6 +18,49 @@ from maapetit.agent.game_view import hud_roi, scale_bottom_anchored_roi
 # the search area's edges.
 JUMP_PROMPT_ROI = (1140, 390, 140, 170)
 
+# Compact prompts (the small hint disc) are accepted on shape alone. Real captures of the
+# current, larger button are an ~83x77 disc whose bottom is bitten by the space keycap, so
+# anything outside the compact bounds must also show the light glyph inside the disc.
+_COMPACT_MAX_SPAN = 72
+_COMPACT_MAX_AREA = 3300
+_LARGE_MAX_SPAN = 104
+_LARGE_MAX_AREA = 7800
+
+
+def _has_glyph_cue(hsv: np.ndarray, contour: np.ndarray) -> bool:
+    """Whether a light, low-saturation glyph sits enclosed in the middle of the disc.
+
+    Every quantity is a ratio against the contour's own bounding box or area, so the
+    check is unchanged by independent horizontal/vertical squeezing of the frame. Plain
+    yellow objects, thin specular highlights and scenery speckles do not match.
+    """
+    x, y, width, height = cv2.boundingRect(contour)
+    mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
+    cv2.drawContours(mask, [contour], -1, 1, thickness=-1)
+    rows, cols = np.ogrid[: hsv.shape[0], : hsv.shape[1]]
+    # Only the central core of the disc counts: rim reflections and the space keycap
+    # outline at the bottom of the button are light too, but are not the glyph.
+    core = mask.astype(bool) & (
+        ((cols + 0.5 - (x + width / 2)) / (0.31 * width)) ** 2
+        + ((rows + 0.5 - (y + height / 2)) / (0.31 * height)) ** 2
+        <= 1.0
+    )
+    core_count = int(core.sum())
+    if core_count <= 0:
+        return False
+    light = core & (hsv[:, :, 1] <= 70) & (hsv[:, :, 2] >= 190)
+    if not 0.12 <= int(light.sum()) / core_count <= 0.50:
+        return False
+    ys, xs = np.nonzero(light)
+    left = (xs.min() - x) / width
+    right = (xs.max() + 1 - x) / width
+    top = (ys.min() - y) / height
+    bottom = (ys.max() + 1 - y) / height
+    # Glyph-sized (not a dot or a scatter of speckles) and centred in the disc.
+    if not 0.18 <= right - left <= 0.62 or not 0.20 <= bottom - top <= 0.62:
+        return False
+    return 0.35 <= (left + right) / 2 <= 0.65 and 0.35 <= (top + bottom) / 2 <= 0.70
+
 
 def has_jump_prompt(
     frame: Frame, *, vertical_scale: float = 1.0, horizontal_scale: float = 1.0,
@@ -40,18 +83,21 @@ def has_jump_prompt(
     contours, _ = cv2.findContours(yellow, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     scale_x = max(0.1, horizontal_scale)
     scale_y = max(0.1, vertical_scale)
+    inverse_scale = np.array([[[1.0 / scale_x, 1.0 / scale_y]]], dtype=np.float32)
+    canonical_rw = rw / scale_x
+    canonical_rh = rh / scale_y
     for contour in contours:
-        # Measure in reference-sized coordinates so the same physical prompt keeps
-        # its bounds and circularity under independent horizontal/vertical squeezing.
-        canonical = np.rint(
-            contour.astype(np.float32) / np.array([[[scale_x, scale_y]]], dtype=np.float32)
-        ).astype(np.int32)
+        # Measure area, perimeter, bounds and hull in the same reference-sized
+        # coordinates so the physical prompt keeps its size and circularity under
+        # independent horizontal/vertical squeezing. Mixing raw and reference
+        # coordinates makes the perimeter shrink and inflates circularity.
+        canonical = contour.astype(np.float32) * inverse_scale
         area = cv2.contourArea(canonical)
-        if not 900 <= area <= 3300:
+        if not 900 <= area <= _LARGE_MAX_AREA:
             continue
-        x, y, width, height = cv2.boundingRect(canonical)
-        canonical_rw = rw / scale_x
-        canonical_rh = rh / scale_y
+        raw_x, raw_y, raw_width, raw_height = cv2.boundingRect(contour)
+        x, y = raw_x / scale_x, raw_y / scale_y
+        width, height = raw_width / scale_x, raw_height / scale_y
         if (
             x < 6 or y < 6
             or x + width > canonical_rw - 6
@@ -62,17 +108,34 @@ def has_jump_prompt(
         center_y = y + height / 2
         if (
             not 0.20 * canonical_rw <= center_x <= 0.80 * canonical_rw
-            or not 0.42 * canonical_rh <= center_y <= 0.85 * canonical_rh
+            or not 0.30 * canonical_rh <= center_y <= 0.85 * canonical_rh
         ):
             continue
-        if not 34 <= width <= 72:
-            continue
-        if not 34 <= height <= 72:
+        if not 34 <= width <= _LARGE_MAX_SPAN or not 34 <= height <= _LARGE_MAX_SPAN:
             continue
         if min(width, height) / max(width, height) < 0.72:
             continue
-        perimeter = cv2.arcLength(contour, True)
+        perimeter = cv2.arcLength(canonical, True)
         circularity = 4.0 * np.pi * area / (perimeter * perimeter) if perimeter else 0.0
-        if circularity >= 0.58 and area / (width * height) >= 0.48:
+        fill = area / (width * height)
+        if (
+            area <= _COMPACT_MAX_AREA
+            and width <= _COMPACT_MAX_SPAN
+            and height <= _COMPACT_MAX_SPAN
+        ):
+            if circularity >= 0.58 and fill >= 0.48:
+                return True
+            continue
+        # Larger disc (the current button): require a clean, round, solid body and the
+        # glyph inside it, so big yellow scenery, rectangles and plain balls stay out.
+        hull_area = cv2.contourArea(cv2.convexHull(canonical))
+        solidity = area / hull_area if hull_area else 0.0
+        if (
+            min(width, height) / max(width, height) >= 0.80
+            and circularity >= 0.68
+            and 0.62 <= fill <= 0.86
+            and solidity >= 0.85
+            and _has_glyph_cue(hsv, contour)
+        ):
             return True
     return False
