@@ -158,10 +158,7 @@ class TestMacPackaging(unittest.TestCase):
         self.assertIsNotNone(retry_step_if)
         assert retry_step_if is not None
         self.assertIn("!cancelled()", retry_step_if.group(1))
-        self.assertIn(
-            "needs.macos.result == 'failure' || needs.macos.result == 'cancelled'",
-            retry_step_if.group(1),
-        )
+        self.assertNotIn("needs.macos.result", retry_step_if.group(1))
         self.assertIn("needs.macos.outputs.primary_acquired != 'true'", retry_step_if.group(1))
         self.assertIn("needs.macos.outputs.fallback_acquired != 'true'", retry_step_if.group(1))
         self.assertIn("needs.macos.outputs.primary_built != 'true'", retry_step_if.group(1))

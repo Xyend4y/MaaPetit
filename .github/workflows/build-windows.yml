@@ -284,7 +284,6 @@ jobs:
       - name: Schedule delayed macOS retry when both runner pools are exhausted
         if: >-
           !cancelled() &&
-          (needs.macos.result == 'failure' || needs.macos.result == 'cancelled') &&
           needs.macos.outputs.primary_built != 'true' &&
           needs.macos.outputs.fallback_built != 'true' &&
           needs.macos.outputs.primary_acquired != 'true' &&
